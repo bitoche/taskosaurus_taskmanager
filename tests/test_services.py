@@ -1,11 +1,11 @@
 """Модульные тесты для сервисного слоя с проверкой многопользовательской изоляции."""
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from taskmanager.core.exceptions import EntityNotFoundError
+from taskmanager.core.exceptions import EntityNotFoundError, TaskNotFoundError
 from taskmanager.models import User
 from taskmanager.models.enums import TaskStatusEnum
 from taskmanager.schemas import (
@@ -98,6 +98,33 @@ async def test_task_service_crud_and_isolation(
     # 6. Удаление
     await service.delete(task1)
     assert await service.get_by_id(task1.task_id, user_id=test_user.user_id) is None
+
+
+@pytest.mark.anyio
+async def test_task_completion_on_create(session: AsyncSession, test_user: User) -> None:
+    """Запись даты выполнения при создании приводит дату к UTC и завершает задачу."""
+    service = TaskService(session)
+    task = await service.create(
+        TaskCreate(title="Готовая задача", closed_dttm="2026-10-25T18:30:00+03:00"),
+        user_id=test_user.user_id,
+    )
+    assert task.task_status == TaskStatusEnum.COMPLETED.value
+    assert task.closed_dttm == datetime(2026, 10, 25, 15, 30)
+
+
+@pytest.mark.anyio
+async def test_task_duplicate_respects_ownership(session: AsyncSession, test_user: User, second_user: User) -> None:
+    """Дублирование задачи доступно только владельцу."""
+    service = TaskService(session)
+    task = await service.create(TaskCreate(title="Личная задача"), user_id=test_user.user_id)
+
+    with pytest.raises(TaskNotFoundError):
+        await service.duplicate(task.task_id, user_id=second_user.user_id)
+
+    copied = await service.duplicate(task.task_id, user_id=test_user.user_id)
+    assert copied.task_id != task.task_id
+    assert copied.title == task.title
+    assert copied.user_id == test_user.user_id
 
 
 @pytest.mark.anyio
@@ -231,7 +258,7 @@ async def test_task_service_execute_query_scoping(
 
 @pytest.mark.anyio
 async def test_list_tasks_range_includes_closed_and_overdue(session: AsyncSession, test_user: User) -> None:
-    """Проверка, что list_tasks в диапазоне включает задачи по сроку, задачи, закрытые в этом периоде, и просроченные активные."""
+    """Фильтр включает задачи по сроку, закрытые в периоде и просроченные активные."""
     service = TaskService(session)
 
     # 1. Задача со сроком далеко в прошлом (2026-05-01), закрытая сегодня

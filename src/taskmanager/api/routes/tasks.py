@@ -239,6 +239,23 @@ async def create_task(
         ) from err
 
 
+@router.post(
+    "/{task_id}/duplicate",
+    response_model=TaskRead,
+    status_code=status.HTTP_201_CREATED,
+    summary="Дублировать задачу",
+    description="Создаёт копию полей и тегов задачи текущего пользователя.",
+    responses={status.HTTP_404_NOT_FOUND: {"description": "Задача не найдена"}},
+)
+async def duplicate_task(
+    task_id: int,
+    current_user: User = Depends(get_current_user),
+    service: TaskService = Depends(get_task_service),
+) -> Task:
+    """Создаёт копию задачи текущего пользователя."""
+    return await service.duplicate(task_id, user_id=current_user.user_id)
+
+
 @router.put(
     "/{task_id}",
     response_model=TaskRead,

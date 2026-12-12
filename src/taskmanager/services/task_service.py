@@ -12,7 +12,7 @@ from sqlalchemy import and_, or_, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from taskmanager.core.exceptions import SqlSecurityError
+from taskmanager.core.exceptions import SqlSecurityError, TaskNotFoundError
 from taskmanager.models import Task, User
 from taskmanager.models.enums import TaskStatusEnum
 from taskmanager.schemas import TaskCreate, TaskUpdate
@@ -145,9 +145,7 @@ class TaskService:
             Созданная сущность Task с присвоенным ID.
         """
         data = dto.model_dump(exclude_unset=True)
-        if "closed_dttm" in data and isinstance(data["closed_dttm"], datetime):
-            if data["closed_dttm"].tzinfo is not None:
-                data["closed_dttm"] = data["closed_dttm"].astimezone(UTC).replace(tzinfo=None)
+        self._apply_completion(data)
         task = Task(**data, user_id=user_id)
         self.session.add(task)
         await self.session.flush()
@@ -173,21 +171,7 @@ class TaskService:
         """
         data = dto.model_dump(exclude_unset=True)
 
-        if "closed_dttm" in data and isinstance(data["closed_dttm"], datetime):
-            if data["closed_dttm"].tzinfo is not None:
-                data["closed_dttm"] = data["closed_dttm"].astimezone(UTC).replace(tzinfo=None)
-
-        # Автоматическая смена статуса при явной передаче даты закрытия
-        if data.get("closed_dttm") is not None:
-            data["task_status"] = TaskStatusEnum.COMPLETED.value
-
-        # Логика перехода между статусами
-        if "task_status" in data and data["task_status"] is not None:
-            if data["task_status"] == TaskStatusEnum.ACTIVE.value:
-                data["closed_dttm"] = None
-            elif data["task_status"] == TaskStatusEnum.COMPLETED.value:
-                if task.closed_dttm is None and data.get("closed_dttm") is None:
-                    data["closed_dttm"] = datetime.now(UTC).replace(tzinfo=None)
+        self._apply_completion(data, task.closed_dttm)
 
         for key, value in data.items():
             setattr(task, key, value)
@@ -195,6 +179,39 @@ class TaskService:
         await self.session.flush()
         await self.session.refresh(task)
         return task
+
+    @staticmethod
+    def _apply_completion(data: dict[str, Any], previous: datetime | None = None) -> None:
+        closed = data.get("closed_dttm")
+        if closed is not None:
+            data["closed_dttm"] = closed.astimezone(UTC).replace(tzinfo=None) if closed.tzinfo else closed
+            data["task_status"] = TaskStatusEnum.COMPLETED.value
+        elif data.get("task_status") == TaskStatusEnum.ACTIVE.value:
+            data["closed_dttm"] = None
+        elif data.get("task_status") == TaskStatusEnum.COMPLETED.value:
+            data["closed_dttm"] = previous or datetime.now(UTC).replace(tzinfo=None)
+
+    async def duplicate(self, task_id: int, user_id: int) -> Task:
+        """Копирует поля и теги задачи текущего пользователя."""
+        source = await self.get_by_id(task_id, user_id)
+        if source is None:
+            raise TaskNotFoundError(task_id)
+        await self.session.refresh(source, attribute_names=["tags"])
+        duplicate = Task(
+            user_id=user_id,
+            title=source.title,
+            description=source.description,
+            link_to_taskmanager=source.link_to_taskmanager,
+            due_date=source.due_date,
+            closed_dttm=source.closed_dttm,
+            task_status=source.task_status,
+            task_priority_id=source.task_priority_id,
+            tags=list(source.tags),
+        )
+        self.session.add(duplicate)
+        await self.session.flush()
+        await self.session.refresh(duplicate)
+        return duplicate
 
     async def delete(self, task: Task) -> None:
         """Удаляет задачу и связанные с ней комментарии (каскадно).

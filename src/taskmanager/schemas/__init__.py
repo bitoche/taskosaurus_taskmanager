@@ -24,6 +24,7 @@ class TaskCreate(BaseModel):
         description: Подробное описание задачи (Markdown или текст).
         link_to_taskmanager: Внешняя ссылка на задачу в стороннем трекере.
         due_date: Дата планируемого выполнения (YYYY-MM-DD).
+        closed_dttm: Дата и время фактического выполнения.
         task_status: Идентификатор статуса (по умолчанию 1 - active).
         task_priority_id: Идентификатор приоритета задачи.
     """
@@ -51,6 +52,10 @@ class TaskCreate(BaseModel):
         default=None,
         description="Дата срока выполнения задачи (YYYY-MM-DD)",
         examples=["2026-10-31"],
+    )
+    closed_dttm: datetime | None = Field(
+        default=None,
+        description="Дата и время фактического выполнения задачи",
     )
     task_status: int | None = Field(
         default=1,

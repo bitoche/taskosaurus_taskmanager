@@ -6,6 +6,51 @@ from httpx import AsyncClient
 from taskmanager.core.config import settings
 from taskmanager.core.security import create_access_token
 from taskmanager.models import User
+from taskmanager.models.enums import TaskStatusEnum
+
+
+@pytest.mark.anyio
+async def test_create_and_duplicate_completed_task(auth_client: AsyncClient) -> None:
+    """Копия получает отдельный ID и сохраняет поля и теги исходной задачи."""
+    created = await auth_client.post(
+        "/api/tasks/",
+        json={
+            "title": "Выполненная задача",
+            "description": "Описание",
+            "due_date": "2026-10-24",
+            "closed_dttm": "2026-10-25T02:05:00+03:00",
+            "link_to_taskmanager": "https://redmine.example.com/issues/123",
+        },
+    )
+    assert created.status_code == 201
+    source = created.json()
+    assert source["task_status"] == TaskStatusEnum.COMPLETED.value
+    assert source["closed_dttm"] == "2026-10-24T23:05:00"
+
+    tag = await auth_client.post("/api/task_tags/", json={"tag_text": "Работа", "tag_color": "#00ff00"})
+    assert tag.status_code == 201
+    tag_id = tag.json()["task_tag_id"]
+    source_id = source["task_id"]
+    assignment = await auth_client.post("/api/task_tags/assign", json={"task_id": source_id, "task_tag_id": tag_id})
+    assert assignment.is_success
+    comment = await auth_client.post("/api/tasks/comment", json={"task_id": source_id, "text": "История оригинала"})
+    assert comment.is_success
+
+    response = await auth_client.post(f"/api/tasks/{source_id}/duplicate")
+    assert response.status_code == 201
+    copied = response.json()
+    copied_id = copied["task_id"]
+    assert copied_id != source_id
+    assert copied["created_at"] >= source["created_at"]
+    assert {key: value for key, value in copied.items() if key not in {"task_id", "created_at"}} == {
+        key: value for key, value in source.items() if key not in {"task_id", "created_at"}
+    }
+
+    links = await auth_client.get("/api/task_tags/tasks")
+    assert any(link["task_id"] == copied_id and link["task_tag_id"] == tag_id for link in links.json())
+    comments = await auth_client.get(f"/api/tasks/{copied_id}/comments")
+    assert comments.json() == []
+    assert (await auth_client.post("/api/tasks/99999/duplicate")).status_code == 404
 
 
 @pytest.mark.anyio
