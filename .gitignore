@@ -63,3 +63,6 @@ _temp_taskmanager/
 # Logs
 logs/*
 !logs/.gitkeep
+
+# Generated project graph
+/graphify-out/
