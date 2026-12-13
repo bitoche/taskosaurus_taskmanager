@@ -1,0 +1,26 @@
+Taskosaurus Noncommercial License
+
+Copyright (c) Taskosaurus copyright holders.
+
+This license covers the original Taskosaurus application, including its WebUI,
+server-side API, source code, visual design, assets, and documentation, to the
+extent the Taskosaurus copyright holders own the rights in them. Third-party
+dependencies, fonts, icons, palettes, and other third-party materials remain
+subject to their own license terms.
+
+You may use, copy, modify, and share Taskosaurus, including its components and
+modified versions, solely for noncommercial purposes. If you share any of
+these materials, include this license and retain the existing copyright notices.
+
+Commercial use of Taskosaurus, its components, or modified versions requires
+prior written permission from the applicable copyright holders. Commercial use
+includes selling or licensing the software for a fee, offering it as part of a
+paid or ad-supported product or service, using it in paid client work, or using
+it to support commercial business operations, even when access to Taskosaurus
+is free of charge.
+
+For commercial permission, contact the project owner via GitHub:
+https://github.com/bitoche
+
+Taskosaurus is provided as is, without warranties of any kind, to the extent
+permitted by applicable law. All rights not expressly granted are reserved.

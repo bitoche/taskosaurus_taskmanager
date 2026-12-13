@@ -58,3 +58,7 @@ uv run ruff format --check .
 ```
 
 Тесты [API](tests/test_api.py) и [сервисов](tests/test_services.py) используют SQLite в памяти. Правила разработки и версионирования описаны в [ARCHITECTURE.md](ARCHITECTURE.md) и [AGENTS.md](AGENTS.md).
+
+## Лицензия
+
+Лицензия [Taskosaurus Noncommercial License](LICENSE) распространяется на приложение Taskosaurus целиком, включая веб-интерфейс и серверный API. Она разрешает использовать, изменять и распространять приложение в некоммерческих целях. Для коммерческого использования нужно предварительное письменное разрешение правообладателя. Запрос можно направить владельцу проекта [bitoche на GitHub](https://github.com/bitoche).
