@@ -12,8 +12,9 @@
 """
 
 from datetime import UTC, date, datetime
+from typing import Any
 
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, Boolean, Date, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from taskmanager.models.base import Base
@@ -54,6 +55,7 @@ class User(Base):
     token_version: Mapped[int] = mapped_column(
         Integer, nullable=False, default=1, doc="Версия токена для инвалидации сессий"
     )
+    theme_preferences: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=_utc_now, doc="Дата и время создания"
     )

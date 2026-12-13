@@ -53,6 +53,7 @@ async def _seed_initial_statuses() -> None:
 def _ensure_schema_columns(conn) -> None:
     """Гарантирует наличие колонок token_version и user_id при старте приложения."""
     from sqlalchemy import inspect
+
     inspector = inspect(conn)
     tables = inspector.get_table_names()
 
@@ -60,6 +61,8 @@ def _ensure_schema_columns(conn) -> None:
         cols = [c["name"] for c in inspector.get_columns("users")]
         if "token_version" not in cols:
             conn.execute(text("ALTER TABLE users ADD COLUMN token_version INTEGER DEFAULT 1 NOT NULL"))
+        if "theme_preferences" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN theme_preferences JSON"))
 
     for tbl in ["task_priority", "task_tag", "task"]:
         if tbl in tables:

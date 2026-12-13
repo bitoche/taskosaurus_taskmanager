@@ -13,11 +13,17 @@ from taskmanager.services.data_transfer_service import DataTransferService
 from taskmanager.services.priority_service import PriorityService
 from taskmanager.services.tag_service import TagService
 from taskmanager.services.task_service import TaskService
+from taskmanager.services.theme_service import ThemeService
 
 
 def get_auth_service(session: AsyncSession = Depends(get_session)) -> AuthService:
     """Провайдер сервиса аутентификации."""
     return AuthService(session)
+
+
+def get_theme_service(session: AsyncSession = Depends(get_session)) -> ThemeService:
+    """Провайдер сервиса оформления."""
+    return ThemeService(session)
 
 
 def get_data_transfer_service(session: AsyncSession = Depends(get_session)) -> DataTransferService:
