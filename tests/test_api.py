@@ -7,6 +7,145 @@ from taskmanager.core.config import settings
 from taskmanager.core.security import create_access_token
 from taskmanager.models import User
 from taskmanager.models.enums import TaskStatusEnum
+from taskmanager.services.task_service import TaskService
+
+
+@pytest.mark.anyio
+async def test_task_planning_and_tag_changes(auth_client: AsyncClient) -> None:
+    """Проверяет закрепление и изменения полей и тегов задачи."""
+    tag = await auth_client.post("/api/task_tags/", json={"tag_text": "План", "tag_color": "#006a70"})
+    assert tag.status_code == 201
+    tag_id = tag.json()["task_tag_id"]
+    response = await auth_client.post(
+        "/api/tasks/",
+        json={
+            "title": "Проверить план",
+            "due_date": "2031-02-10",
+            "add_tag_ids": [tag_id],
+        },
+    )
+    assert response.status_code == 201, response.text
+    task = response.json()
+    assert task["is_pinned"] is False
+    task_id = task["task_id"]
+    pinned = await auth_client.put(f"/api/tasks/{task_id}", json={"is_pinned": True})
+    assert pinned.status_code == 200 and pinned.json()["is_pinned"] is True
+    links = await auth_client.get("/api/task_tags/tasks")
+    assert any(link["task_id"] == task_id and link["task_tag_id"] == tag_id for link in links.json())
+    assert (await auth_client.put(f"/api/tasks/{task_id}", json={"due_date": "2031-02-12"})).status_code == 200
+    updated = await auth_client.put(f"/api/tasks/{task_id}", json={"description": "Правка", "remove_tag_ids": [tag_id]})
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["due_date"] == "2031-02-12"
+    assert updated.json()["is_pinned"] is True
+    unpinned = await auth_client.put(f"/api/tasks/{task_id}", json={"is_pinned": False})
+    assert unpinned.status_code == 200 and unpinned.json()["is_pinned"] is False
+    links = await auth_client.get("/api/task_tags/tasks")
+    assert not any(link["task_id"] == task_id for link in links.json())
+
+
+@pytest.mark.anyio
+async def test_lazy_repeats_share_only_planning(auth_client: AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(TaskService, "repeats_enabled", True)
+    tag = (await auth_client.post("/api/task_tags/", json={"tag_text": "Серия", "tag_color": "#006a70"})).json()
+    priority = (
+        await auth_client.post(
+            "/api/priority/",
+            json={"priority_name": "Высокий", "priority_color": "#006a70", "priority_sorting_weight": 1},
+        )
+    ).json()
+    source = (
+        await auth_client.post(
+            "/api/tasks",
+            json={
+                "title": "Исходная",
+                "due_date": "2031-02-10",
+                "repeat_interval": "weekly",
+                "add_tag_ids": [tag["task_tag_id"]],
+            },
+        )
+    ).json()
+    series_id = source["repeat_series_id"]
+    assert len((await auth_client.get("/api/tasks")).json()) == 1
+    path = f"/api/tasks/repeat-series/{series_id}/occurrences"
+    clone = (await auth_client.post(path, json={"date": "2031-02-17"})).json()
+    updated = await auth_client.put(
+        f"/api/tasks/{clone['task_id']}",
+        json={
+            "title": "Изменённая",
+            "description": "Локальная заметка",
+            "remove_tag_ids": [tag["task_tag_id"]],
+            "is_pinned": True,
+            "task_status": 2,
+            "task_priority_id": priority["priority_id"],
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    assert (await auth_client.get("/api/task_tags/tasks")).json() == []
+    future = (await auth_client.post(path, json={"date": "2031-02-24"})).json()
+    assert future["title"] == "Исходная" and future["description"] is None and not future["is_pinned"]
+    assert future["task_status"] == 1
+    assert future["task_priority_id"] == priority["priority_id"]
+    assert (await auth_client.get(f"/api/tasks/{source['task_id']}")).json()["task_priority_id"] == priority[
+        "priority_id"
+    ]
+    exported = (await auth_client.get("/api/users/me/export")).json()
+    assert exported["repeat_series"][0]["series_id"] == series_id
+    assert all(item["repeat_series_id"] == series_id for item in exported["tasks"])
+    await auth_client.delete(f"/api/tasks/{future['task_id']}")
+    assert (await auth_client.post(path, json={"date": "2031-02-24"})).status_code == 400
+    stopped = await auth_client.put(f"/api/tasks/{source['task_id']}", json={"repeat_interval": None})
+    assert stopped.status_code == 200
+    assert (await auth_client.get("/api/tasks/repeat-series")).json() == []
+    assert (await auth_client.get(f"/api/tasks/{clone['task_id']}")).json()["repeat_interval"] is None
+
+
+@pytest.mark.anyio
+async def test_templates_and_disabled_repeats(
+    auth_client: AsyncClient, admin_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(TaskService, "repeats_enabled", True)
+    source = (
+        await auth_client.post(
+            "/api/tasks", json={"title": "Старая серия", "due_date": "2031-02-10", "repeat_interval": "weekly"}
+        )
+    ).json()
+    series_id = source["repeat_series_id"]
+    clone = (
+        await auth_client.post(f"/api/tasks/repeat-series/{series_id}/occurrences", json={"date": "2031-02-17"})
+    ).json()
+    monkeypatch.setattr(TaskService, "repeats_enabled", False)
+    assert (await auth_client.get("/api/tasks/repeat-series")).json() == []
+    assert (
+        await auth_client.post(f"/api/tasks/repeat-series/{series_id}/occurrences", json={"date": "2031-02-24"})
+    ).status_code == 400
+    assert (
+        await auth_client.post(
+            "/api/tasks", json={"title": "Запрещено", "due_date": "2031-02-10", "repeat_interval": "weekly"}
+        )
+    ).status_code == 400
+    assert (
+        await auth_client.put(f"/api/tasks/{source['task_id']}", json={"title": "Правка", "task_status": 2})
+    ).status_code == 200
+    assert (await auth_client.get(f"/api/tasks/{clone['task_id']}")).json()["repeat_interval"] == "weekly"
+    tag_id = (await auth_client.post("/api/task_tags/", json={"tag_text": "Учёт", "tag_color": "#006a70"})).json()[
+        "task_tag_id"
+    ]
+    path = "/api/tasks/templates"
+    response = await auth_client.post(
+        path, json={"title": "Часы за неделю", "description": "Пн – Пт", "tag_ids": [tag_id]}
+    )
+    assert response.status_code == 201
+    template = response.json()
+    assert len((await auth_client.get("/api/tasks")).json()) == 2
+    assert (await admin_client.get(path)).json() == []
+    item_path = f"{path}/{template['template_id']}"
+    assert (await admin_client.delete(item_path)).status_code == 404
+    updated = await auth_client.put(item_path, json={"title": "Часы", "tag_ids": [tag_id]})
+    assert updated.json()["title"] == "Часы"
+    exported = (await auth_client.get("/api/users/me/export")).json()
+    assert exported["templates"][0]["tags"] == ["Учёт"]
+    assert exported["repeat_series"][0]["series_id"] == series_id
+    assert (await auth_client.delete(item_path)).status_code == 204
 
 
 @pytest.mark.anyio

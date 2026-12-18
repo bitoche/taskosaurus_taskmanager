@@ -14,7 +14,7 @@
 from datetime import UTC, date, datetime
 from typing import Any
 
-from sqlalchemy import JSON, Boolean, Date, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, Boolean, Date, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from taskmanager.models.base import Base
@@ -198,6 +198,38 @@ class TaskTag(Base):
     )
 
 
+class TaskTemplate(Base):
+    """Пользовательский шаблон для создания независимых задач."""
+
+    __tablename__ = "task_template"
+
+    template_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.user_id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(255))
+    description: Mapped[str | None] = mapped_column(Text)
+    link_to_taskmanager: Mapped[str | None] = mapped_column(String(500))
+    task_priority_id: Mapped[int | None] = mapped_column(ForeignKey("task_priority.priority_id", ondelete="SET NULL"))
+    tag_ids: Mapped[list[int]] = mapped_column(JSON, default=list)
+
+
+class TaskRepeatSeries(Base):
+    """Шаблон и общие параметры повторяющихся задач."""
+
+    __tablename__ = "task_repeat_series"
+
+    series_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.user_id", ondelete="CASCADE"), index=True)
+    anchor_date: Mapped[date] = mapped_column(Date)
+    anchor_day: Mapped[int] = mapped_column(Integer)
+    repeat_interval: Mapped[str | None] = mapped_column(String(7))
+    title: Mapped[str] = mapped_column(String(255))
+    description: Mapped[str | None] = mapped_column(Text)
+    link_to_taskmanager: Mapped[str | None] = mapped_column(String(500))
+    task_priority_id: Mapped[int | None] = mapped_column(ForeignKey("task_priority.priority_id", ondelete="SET NULL"))
+    tag_ids: Mapped[list[int]] = mapped_column(JSON, default=list)
+    skipped_dates: Mapped[list[str]] = mapped_column(JSON, default=list)
+
+
 class Task(Base):
     """Основная сущность задачи в календаре (изолированная по пользователю).
 
@@ -220,6 +252,7 @@ class Task(Base):
     """
 
     __tablename__ = "task"
+    __table_args__ = (UniqueConstraint("repeat_series_id", "repeat_occurrence_date"),)
 
     task_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True, doc="Идентификатор задачи")
     user_id: Mapped[int] = mapped_column(
@@ -236,6 +269,14 @@ class Task(Base):
     closed_dttm: Mapped[datetime | None] = mapped_column(
         DateTime, nullable=True, doc="Дата и время фактического закрытия"
     )
+    is_pinned: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    repeat_interval: Mapped[str | None] = mapped_column(String(7))
+    repeat_day: Mapped[int | None] = mapped_column(Integer)
+    repeat_generated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    repeat_series_id: Mapped[str | None] = mapped_column(
+        ForeignKey("task_repeat_series.series_id", ondelete="SET NULL")
+    )
+    repeat_occurrence_date: Mapped[date | None] = mapped_column(Date)
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
         nullable=False,
@@ -257,6 +298,7 @@ class Task(Base):
     )
 
     user: Mapped[User] = relationship(back_populates="tasks", doc="Пользователь-владелец задачи")
+    repeat_series: Mapped[TaskRepeatSeries | None] = relationship()
     status: Mapped[TaskStatus | None] = relationship(back_populates="tasks", doc="Объект статуса задачи")
     priority: Mapped[TaskPriority | None] = relationship(back_populates="tasks", doc="Объект приоритета задачи")
     comments: Mapped[list["TaskComment"]] = relationship(

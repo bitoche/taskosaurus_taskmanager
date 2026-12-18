@@ -6,8 +6,9 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from taskmanager.core.exceptions import EntityNotFoundError
-from taskmanager.models import Task, TaskTag, TaskTagXTask
-from taskmanager.schemas import TagAssign, TagCreate, TagUpdate
+from taskmanager.models import Task, TaskTag, TaskTagXTask, TaskTemplate
+from taskmanager.schemas import TagAssign, TagCreate, TagUpdate, TaskUpdate
+from taskmanager.services.task_service import TaskService
 
 
 class TagService:
@@ -92,7 +93,8 @@ class TagService:
         # Проверяем владение задачей
         task_stmt = select(Task).where(Task.task_id == dto.task_id, Task.user_id == user_id)
         task_res = await self.session.execute(task_stmt)
-        if not task_res.scalars().first():
+        task = task_res.scalars().first()
+        if not task:
             raise EntityNotFoundError("Задача", dto.task_id)
 
         # Проверяем владение тегом
@@ -100,6 +102,14 @@ class TagService:
         tag_res = await self.session.execute(tag_stmt)
         if not tag_res.scalars().first():
             raise EntityNotFoundError("Тег", dto.task_tag_id)
+
+        if TaskService.repeats_enabled and task.repeat_series_id:
+            await TaskService(self.session).update(task, TaskUpdate(add_tag_ids=[dto.task_tag_id]))
+            return await self.session.scalar(
+                select(TaskTagXTask).where(
+                    TaskTagXTask.task_id == dto.task_id, TaskTagXTask.task_tag_id == dto.task_tag_id
+                )
+            )
 
         link = TaskTagXTask(task_tag_id=dto.task_tag_id, task_id=dto.task_id)
         self.session.add(link)
@@ -118,7 +128,12 @@ class TagService:
         # Убеждаемся, что задача принадлежит пользователю
         task_stmt = select(Task).where(Task.task_id == task_id, Task.user_id == user_id)
         task_res = await self.session.execute(task_stmt)
-        if not task_res.scalars().first():
+        task = task_res.scalars().first()
+        if not task:
+            return
+
+        if TaskService.repeats_enabled and task.repeat_series_id:
+            await TaskService(self.session).update(task, TaskUpdate(remove_tag_ids=[tag_id]))
             return
 
         stmt = delete(TaskTagXTask).where(
@@ -151,5 +166,9 @@ class TagService:
         Args:
             tag: Объект тега для удаления.
         """
+        templates = await self.session.scalars(select(TaskTemplate).where(TaskTemplate.user_id == tag.user_id))
+        for template in templates:
+            if tag.task_tag_id in template.tag_ids:
+                template.tag_ids = [tag_id for tag_id in template.tag_ids if tag_id != tag.task_tag_id]
         await self.session.delete(tag)
         await self.session.flush()

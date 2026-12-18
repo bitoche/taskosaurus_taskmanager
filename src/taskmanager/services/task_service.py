@@ -4,18 +4,21 @@
 удаления задач и выполнения безопасных пользовательских SQL-запросов.
 """
 
+from calendar import monthrange
 from collections.abc import Sequence
 from datetime import UTC, date, datetime, time
 from typing import Any
+from uuid import uuid4
 
 from sqlalchemy import and_, or_, select, text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
-from taskmanager.core.exceptions import SqlSecurityError, TaskNotFoundError
-from taskmanager.models import Task, User
+from taskmanager.core.exceptions import EntityNotFoundError, SqlSecurityError, TagNotFoundError, TaskNotFoundError
+from taskmanager.models import Task, TaskPriority, TaskRepeatSeries, TaskTag, TaskTemplate, User
 from taskmanager.models.enums import TaskStatusEnum
-from taskmanager.schemas import TaskCreate, TaskUpdate
+from taskmanager.schemas import TaskCreate, TaskTemplateWrite, TaskUpdate
 from taskmanager.services.sql_guard import validate_and_clean_sql
 
 
@@ -28,6 +31,55 @@ class TaskService:
 
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
+
+    repeats_enabled = False
+
+    async def list_templates(self, user_id: int) -> Sequence[TaskTemplate]:
+        return (
+            await self.session.scalars(
+                select(TaskTemplate)
+                .where(TaskTemplate.user_id == user_id)
+                .order_by(TaskTemplate.title, TaskTemplate.template_id)
+            )
+        ).all()
+
+    async def _get_template(self, template_id: int, user_id: int) -> TaskTemplate:
+        template = await self.session.scalar(
+            select(TaskTemplate).where(TaskTemplate.template_id == template_id, TaskTemplate.user_id == user_id)
+        )
+        if template is None:
+            raise EntityNotFoundError("Шаблон задачи", template_id)
+        return template
+
+    async def save_template(self, dto: TaskTemplateWrite, user_id: int, template_id: int | None = None) -> TaskTemplate:
+        await self._find_tags(dto.tag_ids, user_id)
+        if dto.task_priority_id is not None and not await self.session.scalar(
+            select(TaskPriority.priority_id).where(
+                TaskPriority.priority_id == dto.task_priority_id, TaskPriority.user_id == user_id
+            )
+        ):
+            raise EntityNotFoundError("Приоритет", dto.task_priority_id)
+        values = dto.model_dump()
+        values["tag_ids"] = list(dict.fromkeys(dto.tag_ids))
+        if template_id is None:
+            template = TaskTemplate(user_id=user_id, **values)
+            self.session.add(template)
+        else:
+            template = await self._get_template(template_id, user_id)
+            for name, value in values.items():
+                setattr(template, name, value)
+        await self.session.flush()
+        await self.session.refresh(template)
+        return template
+
+    async def delete_template(self, template_id: int, user_id: int) -> None:
+        await self.session.delete(await self._get_template(template_id, user_id))
+        await self.session.flush()
+
+    def _check_repeat_input(self, data: dict[str, Any]) -> None:
+        if not self.repeats_enabled:
+            if data.pop("repeat_interval", None) is not None:
+                raise ValueError("Повторяющиеся задачи отключены")
 
     @staticmethod
     def _parse_date(val: date | str | None) -> date | None:
@@ -145,9 +197,14 @@ class TaskService:
             Созданная сущность Task с присвоенным ID.
         """
         data = dto.model_dump(exclude_unset=True)
+        self._check_repeat_input(data)
+        added = data.pop("add_tag_ids", [])
         self._apply_completion(data)
         task = Task(**data, user_id=user_id)
+        task.tags = await self._find_tags(added, user_id)
         self.session.add(task)
+        if self.repeats_enabled and task.repeat_interval:
+            self._start_series(task)
         await self.session.flush()
         await self.session.refresh(task)
         return task
@@ -170,13 +227,164 @@ class TaskService:
             Обновленная сущность Task.
         """
         data = dto.model_dump(exclude_unset=True)
-
+        self._check_repeat_input(data)
+        added = data.pop("add_tag_ids", [])
+        removed = set(data.pop("remove_tag_ids", []))
+        series = (
+            await self._get_series(task.repeat_series_id, task.user_id, lock=True)
+            if self.repeats_enabled and task.repeat_series_id
+            else None
+        )
+        await self.session.refresh(task, with_for_update=True)
+        if self.repeats_enabled and task.repeat_series_id and series is None:
+            series = await self._get_series(task.repeat_series_id, task.user_id, lock=True)
         self._apply_completion(data, task.closed_dttm)
+        if added or removed or (not series and data.get("repeat_interval")):
+            await self.session.refresh(task, attribute_names=["tags"])
 
         for key, value in data.items():
             setattr(task, key, value)
 
+        if added or removed:
+            tags = {tag.task_tag_id: tag for tag in task.tags if tag.task_tag_id not in removed}
+            for tag in await self._find_tags(added, task.user_id):
+                tags[tag.task_tag_id] = tag
+            task.tags = list(tags.values())
+        if series:
+            if "repeat_interval" in data and data["repeat_interval"] != series.repeat_interval:
+                if data["repeat_interval"] and not task.due_date:
+                    raise ValueError("Укажите срок для повторяющейся задачи")
+                if data["repeat_interval"]:
+                    series.anchor_date = task.due_date
+                    series.anchor_day = task.due_date.day
+                series.repeat_interval = data["repeat_interval"]
+            if "task_priority_id" in data:
+                series.task_priority_id = task.task_priority_id
+            if added or removed:
+                series.tag_ids = sorted((set(series.tag_ids) - removed) | set(added))
+            if "repeat_interval" in data or "task_priority_id" in data or added or removed:
+                await self._sync_series(series)
+        elif self.repeats_enabled and task.repeat_interval:
+            self._start_series(task)
+
         await self.session.flush()
+        await self.session.refresh(task)
+        return task
+
+    async def _find_tags(self, ids: list[int], user_id: int) -> list[TaskTag]:
+        if not ids:
+            return []
+        result = await self.session.scalars(
+            select(TaskTag).where(TaskTag.user_id == user_id, TaskTag.task_tag_id.in_(ids))
+        )
+        tags = {tag.task_tag_id: tag for tag in result}
+        for tag_id in ids:
+            if tag_id not in tags:
+                raise TagNotFoundError(tag_id)
+        return list(tags.values())
+
+    def _start_series(self, task: Task) -> None:
+        if not task.due_date:
+            raise ValueError("Укажите срок для повторяющейся задачи")
+        series = TaskRepeatSeries(
+            series_id=str(uuid4()),
+            user_id=task.user_id,
+            anchor_date=task.due_date,
+            anchor_day=task.due_date.day,
+            repeat_interval=task.repeat_interval,
+            title=task.title,
+            description=task.description,
+            link_to_taskmanager=task.link_to_taskmanager,
+            task_priority_id=task.task_priority_id,
+            tag_ids=[tag.task_tag_id for tag in task.tags],
+            skipped_dates=[],
+        )
+        self.session.add(series)
+        task.repeat_series = series
+        task.repeat_occurrence_date = task.due_date
+
+    async def _get_series(self, series_id: str, user_id: int, lock: bool = False) -> TaskRepeatSeries | None:
+        stmt = select(TaskRepeatSeries).where(
+            TaskRepeatSeries.series_id == series_id, TaskRepeatSeries.user_id == user_id
+        )
+        if lock:
+            stmt = stmt.with_for_update()
+        return await self.session.scalar(stmt)
+
+    async def list_series(self, user_id: int) -> Sequence[TaskRepeatSeries]:
+        if not self.repeats_enabled:
+            return []
+        return (
+            await self.session.scalars(
+                select(TaskRepeatSeries).where(
+                    TaskRepeatSeries.user_id == user_id, TaskRepeatSeries.repeat_interval.is_not(None)
+                )
+            )
+        ).all()
+
+    async def _series_tags(self, series: TaskRepeatSeries) -> list[TaskTag]:
+        return list(
+            await self.session.scalars(
+                select(TaskTag).where(TaskTag.user_id == series.user_id, TaskTag.task_tag_id.in_(series.tag_ids))
+            )
+        )
+
+    async def _sync_series(self, series: TaskRepeatSeries) -> None:
+        tags = await self._series_tags(series)
+        members = await self.session.scalars(
+            select(Task)
+            .where(Task.repeat_series_id == series.series_id, Task.user_id == series.user_id)
+            .options(selectinload(Task.tags))
+        )
+        for member in members:
+            member.repeat_interval = series.repeat_interval
+            member.task_priority_id = series.task_priority_id
+            member.tags = list(tags)
+
+    @staticmethod
+    def _matches_date(series: TaskRepeatSeries, day: date) -> bool:
+        if day < series.anchor_date or not series.repeat_interval:
+            return False
+        if series.repeat_interval == "monthly":
+            return day.day == min(series.anchor_day, monthrange(day.year, day.month)[1])
+        return series.repeat_interval == "daily" or (day - series.anchor_date).days % 7 == 0
+
+    async def materialize(self, series_id: str, day: date, user_id: int) -> Task:
+        if not self.repeats_enabled:
+            raise ValueError("Повторяющиеся задачи отключены")
+        series = await self._get_series(series_id, user_id, lock=True)
+        if series is None:
+            raise ValueError("Серия повторений недоступна")
+        stmt = select(Task).where(
+            Task.repeat_series_id == series_id, Task.repeat_occurrence_date == day, Task.user_id == user_id
+        )
+        existing = await self.session.scalar(stmt)
+        if existing:
+            return existing
+        if not self._matches_date(series, day) or day.isoformat() in series.skipped_dates:
+            raise ValueError("Эта дата больше не входит в серию повторений")
+        task = Task(
+            user_id=user_id,
+            title=series.title,
+            description=series.description,
+            link_to_taskmanager=series.link_to_taskmanager,
+            due_date=day,
+            repeat_interval=series.repeat_interval,
+            repeat_series_id=series_id,
+            repeat_occurrence_date=day,
+            task_priority_id=series.task_priority_id,
+        )
+        tags = await self._series_tags(series)
+        try:
+            async with self.session.begin_nested():
+                self.session.add(task)
+                task.tags = tags
+                await self.session.flush()
+        except IntegrityError:
+            existing = await self.session.scalar(stmt)
+            if existing is None:
+                raise
+            return existing
         await self.session.refresh(task)
         return task
 
@@ -219,6 +427,10 @@ class TaskService:
         Args:
             task: Сущность Task для удаления.
         """
+        if self.repeats_enabled and task.repeat_series_id and task.repeat_occurrence_date:
+            series = await self._get_series(task.repeat_series_id, task.user_id, lock=True)
+            if series:
+                series.skipped_dates = sorted(set(series.skipped_dates) | {task.repeat_occurrence_date.isoformat()})
         await self.session.delete(task)
         await self.session.flush()
 

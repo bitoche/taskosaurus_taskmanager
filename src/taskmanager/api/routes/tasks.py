@@ -6,17 +6,76 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from taskmanager.api.dependencies import get_current_user, get_task_service
 from taskmanager.core.exceptions import SqlSecurityError
-from taskmanager.models import Task, User
+from taskmanager.models import Task, TaskRepeatSeries, TaskTemplate, User
 from taskmanager.schemas import (
+    RepeatOccurrenceCreate,
+    RepeatSeriesRead,
     SqlQueryRequest,
     SqlQueryResponse,
     TaskCreate,
     TaskRead,
+    TaskTemplateRead,
+    TaskTemplateWrite,
     TaskUpdate,
 )
 from taskmanager.services.task_service import TaskService
 
 router = APIRouter()
+
+
+@router.get("/templates", response_model=list[TaskTemplateRead], summary="Получить шаблоны задач")
+async def list_templates(
+    current_user: User = Depends(get_current_user), service: TaskService = Depends(get_task_service)
+) -> Sequence[TaskTemplate]:
+    return await service.list_templates(current_user.user_id)
+
+
+@router.post(
+    "/templates", response_model=TaskTemplateRead, status_code=status.HTTP_201_CREATED, summary="Создать шаблон задачи"
+)
+async def create_template(
+    body: TaskTemplateWrite,
+    current_user: User = Depends(get_current_user),
+    service: TaskService = Depends(get_task_service),
+) -> TaskTemplate:
+    return await service.save_template(body, current_user.user_id)
+
+
+@router.put("/templates/{template_id}", response_model=TaskTemplateRead, summary="Изменить шаблон задачи")
+async def update_template(
+    template_id: int,
+    body: TaskTemplateWrite,
+    current_user: User = Depends(get_current_user),
+    service: TaskService = Depends(get_task_service),
+) -> TaskTemplate:
+    return await service.save_template(body, current_user.user_id, template_id)
+
+
+@router.delete("/templates/{template_id}", status_code=status.HTTP_204_NO_CONTENT, summary="Удалить шаблон задачи")
+async def delete_template(
+    template_id: int, current_user: User = Depends(get_current_user), service: TaskService = Depends(get_task_service)
+) -> None:
+    await service.delete_template(template_id, current_user.user_id)
+
+
+@router.get("/repeat-series", response_model=list[RepeatSeriesRead], summary="Получить активные серии повторений")
+async def list_repeat_series(
+    current_user: User = Depends(get_current_user), service: TaskService = Depends(get_task_service)
+) -> Sequence[TaskRepeatSeries]:
+    return await service.list_series(current_user.user_id)
+
+
+@router.post("/repeat-series/{series_id}/occurrences", response_model=TaskRead, summary="Создать экземпляр повторения")
+async def materialize_repeat(
+    series_id: str,
+    body: RepeatOccurrenceCreate,
+    current_user: User = Depends(get_current_user),
+    service: TaskService = Depends(get_task_service),
+) -> Task:
+    try:
+        return await service.materialize(series_id, body.date, current_user.user_id)
+    except ValueError as err:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(err)) from err
 
 
 @router.get(

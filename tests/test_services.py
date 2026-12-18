@@ -113,6 +113,47 @@ async def test_task_completion_on_create(session: AsyncSession, test_user: User)
 
 
 @pytest.mark.anyio
+async def test_monthly_repeat_is_created_once(
+    session: AsyncSession, test_user: User, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(TaskService, "repeats_enabled", True)
+    """Проверяет конец месяца и повторное закрытие исходной задачи."""
+    service = TaskService(session)
+    owner = test_user.user_id
+    source = await service.create(
+        TaskCreate(
+            title="Ежемесячный отчёт",
+            due_date=date(2027, 1, 31),
+            repeat_interval="monthly",
+        ),
+        owner,
+    )
+    complete = TaskUpdate(closed_dttm=datetime(2027, 1, 31, 16))
+    await service.update(source, complete)
+    await service.update(source, TaskUpdate(task_status=TaskStatusEnum.ACTIVE.value))
+    await service.update(source, complete)
+    tasks = await service.list_tasks(owner)
+    assert len(tasks) == 1
+    series_id = source.repeat_series_id
+    next_task = await service.materialize(series_id, date(2027, 2, 28), owner)
+    assert (await service.materialize(series_id, date(2027, 2, 28), owner)).task_id == next_task.task_id
+    assert next_task.due_date == date(2027, 2, 28)
+    assert next_task.task_status == TaskStatusEnum.ACTIVE.value
+    await service.update(next_task, TaskUpdate(closed_dttm=datetime(2027, 2, 28, 16)))
+    next_copy = await service.materialize(series_id, date(2027, 3, 31), owner)
+    assert [task.due_date for task in await service.list_tasks(owner)] == [
+        date(2027, 1, 31),
+        date(2027, 2, 28),
+        date(2027, 3, 31),
+    ]
+    await service.update(next_copy, TaskUpdate(repeat_interval=None))
+    assert not await service.list_series(owner)
+    assert all(task.repeat_interval is None for task in await service.list_tasks(owner))
+    with pytest.raises(ValueError):
+        await service.materialize(series_id, date(2027, 4, 30), owner)
+
+
+@pytest.mark.anyio
 async def test_task_duplicate_respects_ownership(session: AsyncSession, test_user: User, second_user: User) -> None:
     """Дублирование задачи доступно только владельцу."""
     service = TaskService(session)

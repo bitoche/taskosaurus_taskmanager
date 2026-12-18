@@ -1,18 +1,30 @@
 """Сервис экспорта и импорта данных пользователя в структурированном JSON-формате."""
 
 from datetime import UTC, datetime
+from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from taskmanager.core.exceptions import EntityNotFoundError
-from taskmanager.models import Task, TaskComment, TaskPriority, TaskTag, TaskTagXTask, User
+from taskmanager.models import (
+    Task,
+    TaskComment,
+    TaskPriority,
+    TaskRepeatSeries,
+    TaskTag,
+    TaskTagXTask,
+    TaskTemplate,
+    User,
+)
 from taskmanager.schemas import (
     ExportComment,
     ExportPriority,
+    ExportRepeatSeries,
     ExportTag,
     ExportTask,
+    ExportTaskTemplate,
     ImportSummary,
     UserDataExport,
 )
@@ -87,12 +99,43 @@ class DataTransferService:
                 due_date=task.due_date,
                 closed_dttm=task.closed_dttm,
                 task_status=task.task_status,
+                is_pinned=task.is_pinned,
+                repeat_interval=task.repeat_interval,
+                repeat_day=task.repeat_day,
+                repeat_generated=task.repeat_generated,
+                repeat_series_id=task.repeat_series_id,
+                repeat_occurrence_date=task.repeat_occurrence_date,
                 priority_name=task.priority.priority_name if task.priority else None,
                 tags=[tag.tag_text for tag in task.tags],
                 comments=[ExportComment(text=c.text, created_at=c.created_at) for c in task.comments],
             )
             tasks.append(exp_task)
 
+        priorities_by_id = {
+            item.priority_id: item.priority_name
+            for item in (await self.session.scalars(select(TaskPriority).where(TaskPriority.user_id == user_id))).all()
+        }
+        tags_by_id = {
+            item.task_tag_id: item.tag_text
+            for item in (await self.session.scalars(select(TaskTag).where(TaskTag.user_id == user_id))).all()
+        }
+        series = await self.session.scalars(select(TaskRepeatSeries).where(TaskRepeatSeries.user_id == user_id))
+        repeat_series = [
+            ExportRepeatSeries(
+                series_id=item.series_id,
+                anchor_date=item.anchor_date,
+                anchor_day=item.anchor_day,
+                repeat_interval=item.repeat_interval,
+                title=item.title,
+                description=item.description,
+                link_to_taskmanager=item.link_to_taskmanager,
+                priority_name=priorities_by_id.get(item.task_priority_id),
+                tags=[tags_by_id[id] for id in item.tag_ids if id in tags_by_id],
+                skipped_dates=item.skipped_dates,
+            )
+            for item in series
+        ]
+        templates = await self.session.scalars(select(TaskTemplate).where(TaskTemplate.user_id == user_id))
         return UserDataExport(
             version="1.0",
             exported_at=_utc_now(),
@@ -100,6 +143,17 @@ class DataTransferService:
             priorities=priorities,
             tags=tags,
             tasks=tasks,
+            repeat_series=repeat_series,
+            templates=[
+                ExportTaskTemplate(
+                    title=item.title,
+                    description=item.description,
+                    link_to_taskmanager=item.link_to_taskmanager,
+                    priority_name=priorities_by_id.get(item.task_priority_id),
+                    tags=[tags_by_id[id] for id in item.tag_ids if id in tags_by_id],
+                )
+                for item in templates
+            ],
         )
 
     async def import_data(self, user_id: int, data: UserDataExport) -> ImportSummary:
@@ -145,10 +199,56 @@ class DataTransferService:
                 tag_map[t_dto.tag_text] = new_t.task_tag_id
                 summary.tags_imported += 1
 
+        for item in data.templates:
+            self.session.add(
+                TaskTemplate(
+                    user_id=user_id,
+                    title=item.title,
+                    description=item.description,
+                    link_to_taskmanager=item.link_to_taskmanager,
+                    task_priority_id=priority_map.get(item.priority_name),
+                    tag_ids=[tag_map[name] for name in item.tags if name in tag_map],
+                )
+            )
+            summary.templates_imported += 1
+
+        series_map = {}
+        for item in data.repeat_series:
+            series = TaskRepeatSeries(
+                series_id=str(uuid4()),
+                user_id=user_id,
+                anchor_date=item.anchor_date,
+                anchor_day=item.anchor_day,
+                repeat_interval=item.repeat_interval,
+                title=item.title,
+                description=item.description,
+                link_to_taskmanager=item.link_to_taskmanager,
+                task_priority_id=priority_map.get(item.priority_name),
+                tag_ids=[tag_map[name] for name in item.tags if name in tag_map],
+                skipped_dates=item.skipped_dates,
+            )
+            self.session.add(series)
+            series_map[item.series_id] = series
         # 3. Задачи, комментарии и теги
         for task_dto in data.tasks:
             p_id = priority_map.get(task_dto.priority_name) if task_dto.priority_name else None
             closed_dt = _to_naive_utc(task_dto.closed_dttm)
+            series = series_map.get(task_dto.repeat_series_id)
+            if series is None and task_dto.repeat_interval and task_dto.due_date:
+                series = TaskRepeatSeries(
+                    series_id=str(uuid4()),
+                    user_id=user_id,
+                    anchor_date=task_dto.due_date,
+                    anchor_day=task_dto.repeat_day or task_dto.due_date.day,
+                    repeat_interval=task_dto.repeat_interval,
+                    title=task_dto.title,
+                    description=task_dto.description,
+                    link_to_taskmanager=task_dto.link_to_taskmanager,
+                    task_priority_id=p_id,
+                    tag_ids=[tag_map[name] for name in task_dto.tags if name in tag_map],
+                    skipped_dates=[],
+                )
+                self.session.add(series)
             new_task = Task(
                 user_id=user_id,
                 title=task_dto.title,
@@ -157,6 +257,12 @@ class DataTransferService:
                 due_date=task_dto.due_date,
                 closed_dttm=closed_dt,
                 task_status=task_dto.task_status or (2 if closed_dt else 1),
+                is_pinned=task_dto.is_pinned,
+                repeat_interval=series.repeat_interval if series else None,
+                repeat_series=series,
+                repeat_occurrence_date=(task_dto.repeat_occurrence_date or task_dto.due_date) if series else None,
+                repeat_day=task_dto.repeat_day,
+                repeat_generated=task_dto.repeat_generated,
                 task_priority_id=p_id,
             )
             self.session.add(new_task)

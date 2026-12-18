@@ -9,14 +9,23 @@
 """
 
 from datetime import date, datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 # ── Задачи (Tasks) ─────────────────────────────────────────────────────────────
 
 
-class TaskCreate(BaseModel):
+class TaskPlanning(BaseModel):
+    """Настройки закрепления и повторения."""
+
+    is_pinned: bool = Field(default=False, description="Задача закреплена в календаре")
+    repeat_interval: Literal["daily", "weekly", "monthly"] | None = Field(
+        default=None, description="Частота повторения"
+    )
+
+
+class TaskCreate(TaskPlanning):
     """Схема для создания новой задачи.
 
     Attributes:
@@ -67,9 +76,10 @@ class TaskCreate(BaseModel):
         description="Идентификатор приоритета задачи",
         examples=[1],
     )
+    add_tag_ids: list[int] = Field(default_factory=list, description="Теги для новой задачи")
 
 
-class TaskUpdate(BaseModel):
+class TaskUpdate(TaskPlanning):
     """Схема для обновления существующей задачи.
 
     Все поля являются опциональными. Обновляются только переданные поля.
@@ -107,9 +117,11 @@ class TaskUpdate(BaseModel):
         default=None,
         description="Новый идентификатор приоритета",
     )
+    add_tag_ids: list[int] = Field(default_factory=list, description="Теги, которые нужно добавить")
+    remove_tag_ids: list[int] = Field(default_factory=list, description="Теги, которые нужно снять")
 
 
-class TaskRead(BaseModel):
+class TaskRead(TaskPlanning):
     """Схема ответа с данными задачи.
 
     Attributes:
@@ -133,8 +145,41 @@ class TaskRead(BaseModel):
     created_at: datetime = Field(description="Дата и время создания")
     task_status: int | None = Field(default=None, description="Статус задачи")
     task_priority_id: int | None = Field(default=None, description="ID приоритета")
+    repeat_series_id: str | None = None
+    repeat_occurrence_date: date | None = None
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class TaskTemplateWrite(BaseModel):
+    title: str = Field(min_length=1, max_length=255)
+    description: str | None = Field(default=None, max_length=10000)
+    link_to_taskmanager: str | None = Field(default=None, max_length=500)
+    task_priority_id: int | None = None
+    tag_ids: list[int] = Field(default_factory=list)
+
+
+class TaskTemplateRead(TaskTemplateWrite):
+    template_id: int
+    model_config = ConfigDict(from_attributes=True)
+
+
+class RepeatSeriesRead(BaseModel):
+    series_id: str
+    anchor_date: date
+    anchor_day: int
+    repeat_interval: Literal["daily", "weekly", "monthly"]
+    title: str
+    description: str | None = None
+    link_to_taskmanager: str | None = None
+    task_priority_id: int | None = None
+    tag_ids: list[int]
+    skipped_dates: list[str]
+    model_config = ConfigDict(from_attributes=True)
+
+
+class RepeatOccurrenceCreate(BaseModel):
+    date: date
 
 
 # ── Комментарии (Comments) ─────────────────────────────────────────────────────
@@ -441,16 +486,41 @@ class ExportComment(BaseModel):
     created_at: datetime | None = None
 
 
-class ExportTask(BaseModel):
+class ExportTask(TaskPlanning):
     title: str
     description: str | None = None
     link_to_taskmanager: str | None = None
     due_date: date | None = None
     closed_dttm: datetime | None = None
     task_status: int | None = 1
+    repeat_day: int | None = Field(default=None, ge=1, le=31)
+    repeat_generated: bool = False
+    repeat_series_id: str | None = None
+    repeat_occurrence_date: date | None = None
     priority_name: str | None = None
     tags: list[str] = Field(default_factory=list)
     comments: list[ExportComment] = Field(default_factory=list)
+
+
+class ExportRepeatSeries(BaseModel):
+    series_id: str
+    anchor_date: date
+    anchor_day: int = Field(ge=1, le=31)
+    repeat_interval: Literal["daily", "weekly", "monthly"] | None = None
+    title: str
+    description: str | None = None
+    link_to_taskmanager: str | None = None
+    priority_name: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    skipped_dates: list[str] = Field(default_factory=list)
+
+
+class ExportTaskTemplate(BaseModel):
+    title: str = Field(min_length=1, max_length=255)
+    description: str | None = None
+    link_to_taskmanager: str | None = None
+    priority_name: str | None = None
+    tags: list[str] = Field(default_factory=list)
 
 
 class UserDataExport(BaseModel):
@@ -460,10 +530,13 @@ class UserDataExport(BaseModel):
     priorities: list[ExportPriority] = Field(default_factory=list)
     tags: list[ExportTag] = Field(default_factory=list)
     tasks: list[ExportTask] = Field(default_factory=list)
+    repeat_series: list[ExportRepeatSeries] = Field(default_factory=list)
+    templates: list[ExportTaskTemplate] = Field(default_factory=list)
 
 
 class ImportSummary(BaseModel):
     tasks_imported: int = 0
+    templates_imported: int = 0
     priorities_imported: int = 0
     tags_imported: int = 0
     comments_imported: int = 0
